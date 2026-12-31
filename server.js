@@ -5,13 +5,28 @@
 // ════════════════════════════════════════════════
 
 require('dotenv').config();
+const crypto     = require('crypto');
 const express    = require('express');
 const session    = require('express-session');
 const fetch      = require('node-fetch');
 const cors       = require('cors');
 const { createClient } = require('@supabase/supabase-js');
 
+// Stop at boot with a clear message instead of failing silently at login
+const REQUIRED_ENV = [
+  'DISCORD_CLIENT_ID', 'DISCORD_CLIENT_SECRET', 'DISCORD_REDIRECT_URI',
+  'FRONTEND_URL', 'SESSION_SECRET', 'SUPABASE_URL', 'SUPABASE_SERVICE_KEY'
+];
+const missingEnv = REQUIRED_ENV.filter(name => !process.env[name]);
+if (missingEnv.length) {
+  console.error('Missing environment variables:', missingEnv.join(', '));
+  process.exit(1);
+}
+
 const app = express();
+// The host terminates HTTPS at a proxy. Without this, express-session sees
+// plain HTTP and never sends the secure login cookie.
+app.set('trust proxy', 1);
 app.use(express.json());
 
 // ── CORS ─────────────────────────────────────────
@@ -67,20 +82,32 @@ app.get('/', (req, res) => {
 // ── Step 1: Redirect user to Discord login ────────
 // Frontend calls this when user clicks "Login with Discord"
 app.get('/auth/discord', (req, res) => {
+  // Random value checked in the callback, so nobody can forge a login
+  const state = crypto.randomBytes(16).toString('hex');
+  req.session.oauthState = state;
+
   const params = new URLSearchParams({
     client_id:     DISCORD_CLIENT_ID,
     redirect_uri:  DISCORD_REDIRECT_URI,
     response_type: 'code',
     scope:         'identify guilds',   // identify = who they are, guilds = what servers they're in
+    state,
   });
-  res.redirect(`${DISCORD_AUTH_URL}?${params}`);
+  req.session.save(err => {
+    if (err) {
+      console.error('Session save failed:', err);
+      return res.redirect(`${process.env.FRONTEND_URL}?auth=error`);
+    }
+    res.redirect(`${DISCORD_AUTH_URL}?${params}`);
+  });
 });
 
 // ── Step 2: Discord sends user back here with a code
 app.get('/auth/callback', async (req, res) => {
-  const { code } = req.query;
+  const { code, state } = req.query;
 
-  if (!code) {
+  if (!code || !state || state !== req.session.oauthState) {
+    console.error('Login callback rejected: missing code or state mismatch');
     return res.redirect(`${process.env.FRONTEND_URL}?auth=error`);
   }
 
@@ -109,16 +136,19 @@ app.get('/auth/callback', async (req, res) => {
     const userRes = await fetch(`${DISCORD_API}/users/@me`, {
       headers: { Authorization: `Bearer ${tokenData.access_token}` }
     });
+    if (!userRes.ok) throw new Error(`Discord user fetch failed: ${userRes.status}`);
     const discordUser = await userRes.json();
 
     // Get all servers the user is in
     const guildsRes = await fetch(`${DISCORD_API}/users/@me/guilds`, {
       headers: { Authorization: `Bearer ${tokenData.access_token}` }
     });
+    // A Discord outage or rate limit is an error, not "you are not a member"
+    if (!guildsRes.ok) throw new Error(`Discord guilds fetch failed: ${guildsRes.status}`);
     const guilds = await guildsRes.json();
 
     // Access granted if user is in ANY ONE of the three servers
-    const guildIds = Array.isArray(guilds) ? guilds.map(g => g.id) : [];
+    const guildIds = guilds.map(g => g.id);
     const inSector7  = guildIds.includes(process.env.SECTOR7_SERVER_ID);
     const inProject7 = guildIds.includes(process.env.PROJECT7_SERVER_ID);
     const inServer3  = guildIds.includes('1498774346670276690');
@@ -131,7 +161,9 @@ app.get('/auth/callback', async (req, res) => {
       return res.redirect(`${process.env.FRONTEND_URL}?auth=rejected&missing=${missing}`);
     }
 
-    // They are a member — save to session
+    // They are a member — start a fresh session and save them to it
+    await new Promise((resolve, reject) =>
+      req.session.regenerate(err => (err ? reject(err) : resolve())));
     req.session.user = {
       id:            discordUser.id,
       username:      discordUser.username,
@@ -140,12 +172,17 @@ app.get('/auth/callback', async (req, res) => {
     };
 
     // Create or update their profile in Supabase
-    await supabase.from('members').upsert({
+    const { error: upsertError } = await supabase.from('members').upsert({
       discord_id:  discordUser.id,
       username:    discordUser.username,
       avatar:      discordUser.avatar,
       last_login:  new Date().toISOString(),
     }, { onConflict: 'discord_id' });
+    if (upsertError) console.error('Member upsert failed:', upsertError);
+
+    // Make sure the session is stored before the browser moves on
+    await new Promise((resolve, reject) =>
+      req.session.save(err => (err ? reject(err) : resolve())));
 
     // Pass user data directly in URL so frontend doesn't need a cookie check
     const userParam = encodeURIComponent(JSON.stringify({
@@ -172,8 +209,14 @@ app.get('/auth/me', (req, res) => {
 
 // ── Logout ────────────────────────────────────────
 app.post('/auth/logout', (req, res) => {
-  req.session.destroy();
-  res.json({ success: true });
+  req.session.destroy(err => {
+    if (err) {
+      console.error('Logout failed:', err);
+      return res.status(500).json({ error: 'Logout failed' });
+    }
+    res.clearCookie('connect.sid', { httpOnly: true, secure: true, sameSite: 'none' });
+    res.json({ success: true });
+  });
 });
 
 // ════════════════════════════════════════════════
